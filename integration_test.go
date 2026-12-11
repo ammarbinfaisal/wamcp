@@ -22,7 +22,7 @@ func TestAuthenticatedMCP(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer archive.db.Close()
-	bridge, err := newBridge(ctx, archive)
+	bridge, err := newBridge(ctx, archive, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -85,8 +85,8 @@ func TestAuthenticatedMCP(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(tools.Tools) != 4 {
-		t.Fatalf("got %d tools, want 4", len(tools.Tools))
+	if len(tools.Tools) != 5 {
+		t.Fatalf("got %d tools, want 5", len(tools.Tools))
 	}
 	for _, tool := range tools.Tools {
 		if tool.Annotations == nil || !tool.Annotations.ReadOnlyHint {

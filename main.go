@@ -15,6 +15,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"runtime/debug"
 	"strings"
 	"syscall"
 	"time"
@@ -22,11 +23,18 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
-const version = "0.2.0"
+const version = "0.3.0"
 
 func main() {
 	log.SetFlags(log.LstdFlags | log.LUTC)
 	syscall.Umask(0o077)
+	if len(os.Args) == 2 && os.Args[1] == "--extract-attachment-pdf" {
+		debug.SetMemoryLimit(128 << 20)
+		if err := extractPDF(os.Stdin, os.Stdout); err != nil {
+			log.Fatal(err)
+		}
+		return
+	}
 	if err := run(); err != nil {
 		log.Fatal(err)
 	}
@@ -43,7 +51,8 @@ func run() error {
 	pairQR := flag.Bool("pair-qr", false, "display a QR code for linking from another device")
 	pairQRFile := flag.String("pair-qr-file", "", "write a temporary linking QR code as a PNG")
 	issueToken := flag.Bool("issue-token", false, "generate and append a new agent bearer token")
-	enableSend := flag.Bool("enable-send", false, "allow authenticated agents to send WhatsApp text messages")
+	enableSend := flag.Bool("enable-send", false, "allow authenticated agents to send and forward WhatsApp text")
+	enableStatus := flag.Bool("enable-status", false, "cache and list WhatsApp Status updates, and allow posting when sending is enabled")
 	showVersion := flag.Bool("version", false, "print the version")
 	flag.Parse()
 	if *showVersion {
@@ -72,8 +81,11 @@ func run() error {
 	if err != nil {
 		return err
 	}
-	defer archive.db.Close()
-	bridge, err := newBridge(ctx, archive)
+	defer func() {
+		stop()
+		archive.db.Close()
+	}()
+	bridge, err := newBridge(ctx, archive, *enableStatus)
 	if err != nil {
 		return err
 	}
@@ -88,7 +100,7 @@ func run() error {
 		Handler:           newHandler(bridge, tokenFile, *enableSend),
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       15 * time.Second,
-		WriteTimeout:      30 * time.Second,
+		WriteTimeout:      75 * time.Second,
 		IdleTimeout:       60 * time.Second,
 		MaxHeaderBytes:    16 << 10,
 	}
@@ -170,8 +182,16 @@ func decodeToken(s string) (token [32]byte, ok bool) {
 func newHandler(bridge *bridge, tokenFile string, enableSend bool) http.Handler {
 	server := mcp.NewServer(&mcp.Implementation{Name: "whatsapp", Version: version}, nil)
 	bridge.addTools(server)
+	bridge.addReadAttachmentTool(server, bridge.downloadAttachment)
+	if bridge.captureStatus {
+		bridge.addStatusReadTool(server)
+	}
 	if enableSend {
 		addSendTool(server, bridge.sendText)
+		bridge.addForwardTool(server, bridge.sendPayload, bridge.prepareForwardedAttachment)
+		if bridge.captureStatus {
+			bridge.addStatusPostTool(server, bridge.sendPayload)
+		}
 	}
 	transport := mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server {
 		return server

@@ -23,15 +23,21 @@ import (
 )
 
 type bridge struct {
-	archive *archive
-	client  *whatsmeow.Client
-	handler uint32
+	archive       *archive
+	client        *whatsmeow.Client
+	handler       uint32
+	captureStatus bool
 
 	mu      sync.RWMutex
 	account string
 }
 
-func newBridge(ctx context.Context, a *archive) (*bridge, error) {
+func newBridge(ctx context.Context, a *archive, captureStatus bool) (*bridge, error) {
+	if captureStatus {
+		if err := a.initStatuses(ctx); err != nil {
+			return nil, fmt.Errorf("initialize WhatsApp Status cache: %w", err)
+		}
+	}
 	container := sqlstore.NewWithDB(a.db, "sqlite", nil)
 	if err := container.Upgrade(ctx); err != nil {
 		return nil, fmt.Errorf("upgrade WhatsApp store: %w", err)
@@ -40,10 +46,13 @@ func newBridge(ctx context.Context, a *archive) (*bridge, error) {
 	if err != nil {
 		return nil, fmt.Errorf("read WhatsApp linked device: %w", err)
 	}
-	b := &bridge{archive: a, client: whatsmeow.NewClient(device, nil)}
+	b := &bridge{archive: a, client: whatsmeow.NewClient(device, nil), captureStatus: captureStatus}
 	b.client.InitialAutoReconnect = true
 	b.setAccount(device.GetJID())
 	b.handler = b.client.AddEventHandler(func(evt any) { b.onEvent(ctx, evt) })
+	if captureStatus {
+		go a.purgeExpiredStatuses(ctx)
+	}
 	return b, nil
 }
 
@@ -68,12 +77,16 @@ func (b *bridge) linkedAccount() string {
 }
 
 func (b *bridge) sendText(ctx context.Context, recipient types.JID, text string) (sendMessageResult, error) {
+	return b.sendPayload(ctx, recipient, &waE2E.Message{Conversation: &text})
+}
+
+func (b *bridge) sendPayload(ctx context.Context, recipient types.JID, payload *waE2E.Message) (sendMessageResult, error) {
 	if b.linkedAccount() == "" || !b.client.IsLoggedIn() {
 		return sendMessageResult{}, errors.New("WhatsApp is disconnected")
 	}
 	ctx, cancel := context.WithTimeout(ctx, 25*time.Second)
 	defer cancel()
-	response, err := b.client.SendMessage(ctx, recipient, &waE2E.Message{Conversation: &text}, whatsmeow.SendRequestExtra{
+	response, err := b.client.SendMessage(ctx, recipient, payload, whatsmeow.SendRequestExtra{
 		CheckPermissions: true,
 	})
 	switch {
@@ -198,6 +211,10 @@ func (b *bridge) onEvent(ctx context.Context, event any) {
 		log.Print("WhatsApp rejected this client version")
 	case *events.Message:
 		account := b.linkedAccount()
+		if b.captureStatus && evt.Info.Chat == types.StatusBroadcastJID {
+			b.cacheStatusEvent(ctx, account, evt)
+			return
+		}
 		m, ok := archiveMessage(evt)
 		if account != "" && ok {
 			if _, err := b.archive.db.ExecContext(ctx, saveMessage, m.values(account)...); err != nil && ctx.Err() == nil {
@@ -213,6 +230,16 @@ func (b *bridge) importHistory(ctx context.Context, data *waHistorySync.HistoryS
 	account := b.linkedAccount()
 	if account == "" {
 		return
+	}
+	if b.captureStatus {
+		for _, web := range data.GetStatusV3Messages() {
+			if web == nil || web.GetKey().GetRemoteJID() != types.StatusBroadcastJID.String() {
+				continue
+			}
+			if evt, err := b.client.ParseWebMessage(types.StatusBroadcastJID, web); err == nil {
+				b.cacheStatusEvent(ctx, account, evt)
+			}
+		}
 	}
 	for _, conversation := range data.GetConversations() {
 		chat, err := types.ParseJID(conversation.GetID())
@@ -296,8 +323,12 @@ func archiveMessage(evt *events.Message) (message, bool) {
 		// ParseWebMessage unwraps historical edits before returning them.
 		m.changedAt = info.Timestamp.UnixMilli()
 	}
+	if content.GetImageMessage().GetViewOnce() || content.GetVideoMessage().GetViewOnce() || content.GetExtendedTextMessage().GetViewOnce() {
+		return message{}, false
+	}
 	m.Text = messageText(content)
-	return m, m.Text != ""
+	m.media = messageAttachment(content)
+	return m, m.Text != "" || m.media != nil
 }
 
 func messageText(msg *waE2E.Message) string {

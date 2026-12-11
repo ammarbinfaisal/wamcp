@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
+	"go.mau.fi/whatsmeow/proto/waE2E"
 	"go.mau.fi/whatsmeow/types"
 )
 
@@ -46,6 +47,20 @@ type sendMessageResult struct {
 	Timestamp time.Time `json:"timestamp"`
 }
 
+type messageSender func(context.Context, types.JID, *waE2E.Message) (sendMessageResult, error)
+
+type forwardMessageArgs struct {
+	SourceChatID      string `json:"source_chat_id" jsonschema:"exact chat ID containing the cached source message"`
+	MessageID         string `json:"message_id" jsonschema:"ID of the source message returned by a listing or search tool"`
+	Recipient         string `json:"recipient" jsonschema:"exact destination chat ID or international phone number starting with +"`
+	RequireAttachment bool   `json:"require_attachment,omitempty" jsonschema:"set true when the original file or photo must be included"`
+}
+
+type forwardMessageResult struct {
+	sendMessageResult
+	AttachmentForwarded bool `json:"attachment_forwarded"`
+}
+
 var (
 	internationalNumber = regexp.MustCompile(`^\+[1-9][0-9]{0,14}$`)
 	numericChatUser     = regexp.MustCompile(`^[0-9]+$`)
@@ -66,12 +81,14 @@ func parseRecipient(input string) (types.JID, error) {
 	return types.EmptyJID, errors.New("recipient must be a direct or group chat ID or an international phone number starting with +")
 }
 
+var writeTool = &mcp.ToolAnnotations{DestructiveHint: new(false), OpenWorldHint: new(true)}
+
 func addSendTool(server *mcp.Server, sendText func(context.Context, types.JID, string) (sendMessageResult, error)) {
 	mcp.AddTool(server, &mcp.Tool{
 		Name: "whatsapp_send_message",
 		Description: "Send a text message immediately from the linked WhatsApp account to one direct or group chat. " +
 			"Use only with the user's authorization for the recipient and text.",
-		Annotations: &mcp.ToolAnnotations{DestructiveHint: new(false), OpenWorldHint: new(true)},
+		Annotations: writeTool,
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, args sendMessageArgs) (*mcp.CallToolResult, sendMessageResult, error) {
 		id, err := parseRecipient(args.Recipient)
 		if err != nil {
@@ -83,6 +100,53 @@ func addSendTool(server *mcp.Server, sendText func(context.Context, types.JID, s
 		result, err := sendText(ctx, id, args.Text)
 		return nil, result, err
 	})
+}
+
+func (b *bridge) addForwardTool(server *mcp.Server, send messageSender, prepareAttachment attachmentForwarder) {
+	mcp.AddTool(server, &mcp.Tool{
+		Name: "whatsapp_forward_message",
+		Description: "Forward a cached WhatsApp message immediately, including its original photo or file when cached. " +
+			"Set require_attachment when the user expects the original file or photo. Use the exact source IDs and the user's authorized destination.",
+		Annotations: writeTool,
+	}, func(ctx context.Context, _ *mcp.CallToolRequest, args forwardMessageArgs) (*mcp.CallToolResult, forwardMessageResult, error) {
+		recipient, err := parseRecipient(args.Recipient)
+		if err != nil {
+			return nil, forwardMessageResult{}, err
+		}
+		sourceChat := strings.TrimSpace(args.SourceChatID)
+		messageID := strings.TrimSpace(args.MessageID)
+		if sourceChat == "" || messageID == "" {
+			return nil, forwardMessageResult{}, errors.New("source_chat_id and message_id are required")
+		}
+		account := b.linkedAccount()
+		if account == "" {
+			return nil, forwardMessageResult{}, errors.New("WhatsApp is unlinked")
+		}
+		text, attachment, err := b.archive.messageContent(ctx, account, sourceChat, messageID)
+		if err != nil {
+			return nil, forwardMessageResult{}, err
+		}
+		if attachment == nil && args.RequireAttachment {
+			return nil, forwardMessageResult{}, errors.New("the original attachment is unavailable in the cache")
+		}
+		ctx, cancel := context.WithTimeout(ctx, 60*time.Second)
+		defer cancel()
+		payload := &waE2E.Message{
+			ExtendedTextMessage: &waE2E.ExtendedTextMessage{Text: &text, ContextInfo: forwardedContext()},
+		}
+		if attachment != nil {
+			payload, err = prepareAttachment(ctx, attachment, text)
+			if err != nil {
+				return nil, forwardMessageResult{}, err
+			}
+		}
+		result, err := send(ctx, recipient, payload)
+		return nil, forwardMessageResult{sendMessageResult: result, AttachmentForwarded: attachment != nil}, err
+	})
+}
+
+func forwardedContext() *waE2E.ContextInfo {
+	return &waE2E.ContextInfo{IsForwarded: new(true), ForwardingScore: new(uint32(1))}
 }
 
 func (b *bridge) addTools(server *mcp.Server) {

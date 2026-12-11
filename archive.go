@@ -15,16 +15,18 @@ import (
 type archive struct{ db *sql.DB }
 
 type message struct {
-	ChatID     string    `json:"chat_id"`
-	ID         string    `json:"id"`
-	SenderID   string    `json:"sender_id"`
-	SenderName string    `json:"sender_name,omitempty"`
-	Time       time.Time `json:"timestamp"`
-	FromMe     bool      `json:"from_me"`
-	Text       string    `json:"text"`
+	ChatID     string          `json:"chat_id"`
+	ID         string          `json:"id"`
+	SenderID   string          `json:"sender_id"`
+	SenderName string          `json:"sender_name,omitempty"`
+	Time       time.Time       `json:"timestamp"`
+	FromMe     bool            `json:"from_me"`
+	Text       string          `json:"text"`
+	Attachment *attachmentInfo `json:"attachment,omitempty"`
 
 	changedAt int64
 	revoked   bool
+	media     *attachmentRef
 }
 
 type chat struct {
@@ -73,6 +75,7 @@ func openArchive(ctx context.Context, dir string) (*archive, error) {
 			sent_at INTEGER NOT NULL,
 			from_me INTEGER NOT NULL,
 			body TEXT NOT NULL,
+			attachment BLOB,
 			changed_at INTEGER NOT NULL,
 			revoked INTEGER NOT NULL,
 			PRIMARY KEY (account, chat_id, id)
@@ -92,22 +95,33 @@ func openArchive(ctx context.Context, dir string) (*archive, error) {
 		db.Close()
 		return nil, err
 	}
+	var hasAttachment bool
+	err = db.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM pragma_table_info('messages') WHERE name = 'attachment')").Scan(&hasAttachment)
+	if err == nil && !hasAttachment {
+		_, err = db.ExecContext(ctx, "ALTER TABLE messages ADD COLUMN attachment BLOB")
+	}
+	if err != nil {
+		db.Close()
+		return nil, err
+	}
 	return &archive{db: db}, nil
 }
 
 const saveMessage = `
-	INSERT INTO messages (account, chat_id, id, sender_id, sender_name, sent_at, from_me, body, changed_at, revoked)
-	VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+	INSERT INTO messages (account, chat_id, id, sender_id, sender_name, sent_at, from_me, body, changed_at, revoked, attachment)
+	VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 	ON CONFLICT (account, chat_id, id) DO UPDATE SET
 		body = excluded.body,
 		changed_at = excluded.changed_at,
-		revoked = excluded.revoked
+		revoked = excluded.revoked,
+		attachment = excluded.attachment
 	WHERE messages.revoked = 0
-		AND (excluded.revoked = 1 OR excluded.changed_at > messages.changed_at)
+		AND (excluded.revoked = 1 OR excluded.changed_at > messages.changed_at
+			OR (excluded.changed_at = messages.changed_at AND messages.attachment IS NULL AND excluded.attachment IS NOT NULL))
 `
 
 func (m message) values(account string) []any {
-	return []any{account, m.ChatID, m.ID, m.SenderID, m.SenderName, m.Time.Unix(), m.FromMe, m.Text, m.changedAt, m.revoked}
+	return []any{account, m.ChatID, m.ID, m.SenderID, m.SenderName, m.Time.Unix(), m.FromMe, m.Text, m.changedAt, m.revoked, m.media}
 }
 
 func (a *archive) addHistory(ctx context.Context, account, chatID, name string, messages []message) error {
@@ -136,6 +150,25 @@ func (a *archive) addHistory(ctx context.Context, account, chatID, name string, 
 		}
 	}
 	return tx.Commit()
+}
+
+func (a *archive) messageContent(ctx context.Context, account, chatID, messageID string) (string, *attachmentRef, error) {
+	var body string
+	var media attachmentRef
+	err := a.db.QueryRowContext(ctx, `
+		SELECT body, attachment FROM messages
+		WHERE account = ? AND chat_id = ? AND id = ? AND revoked = 0
+	`, account, chatID, messageID).Scan(&body, &media)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", nil, errors.New("the source message is unavailable in the cache")
+	}
+	if err != nil {
+		return "", nil, errors.New("could not read the source message")
+	}
+	if media.Kind == "" {
+		return body, nil, nil
+	}
+	return body, &media, nil
 }
 
 func (a *archive) listChats(ctx context.Context, account string, page pageArgs) ([]chat, error) {
@@ -167,7 +200,7 @@ func (a *archive) listChats(ctx context.Context, account string, page pageArgs) 
 func (a *archive) listMessages(ctx context.Context, account, chatID, query string, page pageArgs) ([]message, error) {
 	query = strings.TrimSpace(query)
 	statement := `
-		SELECT chat_id, id, sender_id, sender_name, sent_at, from_me, body
+		SELECT chat_id, id, sender_id, sender_name, sent_at, from_me, body, attachment
 		FROM messages WHERE account = ? AND revoked = 0
 	`
 	args := []any{account}
@@ -190,8 +223,12 @@ func (a *archive) listMessages(ctx context.Context, account, chatID, query strin
 	for rows.Next() {
 		var m message
 		var timestamp int64
-		if err := rows.Scan(&m.ChatID, &m.ID, &m.SenderID, &m.SenderName, &timestamp, &m.FromMe, &m.Text); err != nil {
+		var media attachmentRef
+		if err := rows.Scan(&m.ChatID, &m.ID, &m.SenderID, &m.SenderName, &timestamp, &m.FromMe, &m.Text, &media); err != nil {
 			return nil, err
+		}
+		if media.Kind != "" {
+			m.Attachment = &media.attachmentInfo
 		}
 		m.Time = time.Unix(timestamp, 0).UTC()
 		messages = append(messages, m)
