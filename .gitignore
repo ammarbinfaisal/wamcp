@@ -1,0 +1,10 @@
+/dist/
+/wamcp
+/.wamcp/
+/.env
+/state/
+agent-tokens
+tunnel-credentials.json
+whatsapp.db*
+pairing.png
+.pairing-*.png
